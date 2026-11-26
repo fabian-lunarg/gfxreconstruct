@@ -26,12 +26,14 @@
 
 #include "decode/block_buffer.h"
 #include "decode/block_parser.h"
+#include "decode/fill_memory_2_patch.h"
 #include "format/format.h"
 #include "format/format_util.h"
 #include "generated/generated_vulkan_consumer.h"
 #include "generated/generated_vulkan_decoder.h"
 #include "util/compressor.h"
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -61,6 +63,21 @@ class FillMemoryRecorder : public decode::VulkanConsumer
     std::vector<Fill> fills;
 };
 
+// Keeps what ProcessFillMemoryCommand2 receives, and lets the default split run too.
+class FillMemory2Recorder : public FillMemoryRecorder
+{
+  public:
+    void ProcessFillMemoryCommand2(uint64_t                                     memory_id,
+                                   const decode::FillMemoryModifiers&           modifiers,
+                                   const std::vector<decode::FillMemoryRecord>& records) override
+    {
+        received_modifiers.push_back(modifiers);
+        FillMemoryRecorder::ProcessFillMemoryCommand2(memory_id, modifiers, records);
+    }
+
+    std::vector<decode::FillMemoryModifiers> received_modifiers;
+};
+
 struct TestRecord
 {
     uint64_t             offset;
@@ -78,6 +95,22 @@ void Append(std::vector<uint8_t>* bytes, const T& value)
 {
     const auto* first = reinterpret_cast<const uint8_t*>(&value);
     bytes->insert(bytes->end(), first, first + sizeof(T));
+}
+
+format::ResourceValueRange MakeRange(
+    format::ResourceValueType type, uint64_t offset, uint32_t count = 1, uint32_t stride = 0, uint64_t context_id = 0)
+{
+    return { offset, context_id, count, stride, static_cast<uint32_t>(type) };
+}
+
+TestModifier MakeResourceValuesModifier(const std::vector<format::ResourceValueRange>& ranges)
+{
+    TestModifier modifier{ static_cast<uint32_t>(format::FillMemoryModifierId::kResourceValues), {} };
+    for (const format::ResourceValueRange& range : ranges)
+    {
+        Append(&modifier.data, range);
+    }
+    return modifier;
 }
 
 // Data that compresses well but differs per record and per byte position.
@@ -271,4 +304,228 @@ TEST_CASE("A truncated FillMemoryCommand2 block is dropped whole", "[fill_memory
     ParseAndDispatch(&parser, &decoder, &block);
 
     REQUIRE(recorder.fills.empty());
+}
+
+TEST_CASE("FillMemoryCommand2 modifiers reach the consumer, unknown ones are skipped by size", "[fill_memory_2]")
+{
+    // Three ranges, so a wrong step between them shows.
+    const std::vector<format::ResourceValueRange> values = {
+        MakeRange(format::ResourceValueType::kBufferDeviceAddress, 4100, 5, 24),
+        MakeRange(format::ResourceValueType::kShaderGroupHandle, 16, 3, 64, 0x1122334455),
+        MakeRange(format::ResourceValueType::kAccelerationStructureAddress, 0x123456789a)
+    };
+
+    // Unknown modifiers before and after the known one, with sizes that are not a multiple of 4 or 8.
+    const std::vector<TestModifier> modifiers = { { 0xffff0001, MakeData(5, 1) },
+                                                  MakeResourceValuesModifier(values),
+                                                  { 0xffff0002, MakeData(13, 2) } };
+    const std::vector<TestRecord>   records   = { { 0, MakeData(32, 20) }, { 512, MakeData(9, 40) } };
+
+    std::vector<uint8_t> block = WriteFillMemory2Block(7, modifiers, records, nullptr);
+
+    bool err_triggered = false;
+    auto err_handler   = [&err_triggered](decode::BlockIOError, const char*) { err_triggered = true; };
+
+    decode::BlockParser   parser(err_handler, nullptr);
+    decode::VulkanDecoder decoder;
+    FillMemory2Recorder   recorder;
+    decoder.AddConsumer(&recorder);
+
+    ParseAndDispatch(&parser, &decoder, &block);
+
+    REQUIRE_FALSE(err_triggered);
+    REQUIRE(recorder.received_modifiers.size() == 1);
+
+    const decode::FillMemoryModifiers& received = recorder.received_modifiers[0];
+    REQUIRE(received.unknown_ids == std::vector<uint32_t>{ 0xffff0001, 0xffff0002 });
+    REQUIRE(received.resource_values.size() == values.size());
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        REQUIRE(received.resource_values[i].type == values[i].type);
+        REQUIRE(received.resource_values[i].offset == values[i].offset);
+        REQUIRE(received.resource_values[i].context_id == values[i].context_id);
+        REQUIRE(received.resource_values[i].count == values[i].count);
+        REQUIRE(received.resource_values[i].stride == values[i].stride);
+    }
+
+    REQUIRE(recorder.fills.size() == 2);
+    RequireFill(recorder.fills[0], 7, records[0]);
+    RequireFill(recorder.fills[1], 7, records[1]);
+}
+
+TEST_CASE("A FillMemoryCommand2 block with malformed resource values is dropped whole", "[fill_memory_2]")
+{
+    // One byte short of, or past, a whole range.
+    const int size_error = GENERATE(-1, 1);
+    INFO("size error " << size_error);
+
+    TestModifier modifier =
+        MakeResourceValuesModifier({ MakeRange(format::ResourceValueType::kBufferDeviceAddress, 0) });
+    modifier.data.resize(modifier.data.size() + size_error);
+
+    const std::vector<TestRecord> records = { { 0, MakeData(32, 20) } };
+    std::vector<uint8_t>          block   = WriteFillMemory2Block(7, { modifier }, records, nullptr);
+
+    decode::BlockParser   parser([](decode::BlockIOError, const char*) {}, nullptr);
+    decode::VulkanDecoder decoder;
+    FillMemory2Recorder   recorder;
+    decoder.AddConsumer(&recorder);
+
+    ParseAndDispatch(&parser, &decoder, &block);
+
+    REQUIRE(recorder.received_modifiers.empty());
+    REQUIRE(recorder.fills.empty());
+}
+
+namespace
+{
+
+constexpr uint32_t kAddressSize = 8;
+constexpr uint32_t kHandleSize  = 32;
+
+// An address add carries across bytes, so a gather or scatter at the wrong place shows.
+void MapTestAddress(uint8_t* value)
+{
+    uint64_t address = 0;
+    std::memcpy(&address, value, sizeof(address));
+    address += 0x0102030405060708ull;
+    std::memcpy(value, &address, sizeof(address));
+}
+
+void MapTestHandle(uint8_t* value)
+{
+    std::reverse(value, value + kHandleSize);
+}
+
+std::vector<decode::FillMemoryRecord> MakeRecords(const std::vector<TestRecord>& test_records)
+{
+    std::vector<decode::FillMemoryRecord> records;
+    for (const TestRecord& record : test_records)
+    {
+        records.push_back({ record.offset, record.data.size(), record.data.data() });
+    }
+    return records;
+}
+
+// Compares the patched records with a flat image of the memory.
+void RequireImage(const decode::FillMemoryPatcher& patcher,
+                  const std::vector<TestRecord>&   test_records,
+                  const std::vector<uint8_t>&      image)
+{
+    const std::vector<decode::FillMemoryRecord>& records = patcher.GetRecords();
+    REQUIRE(records.size() == test_records.size());
+    for (size_t i = 0; i < records.size(); ++i)
+    {
+        INFO("record " << i);
+        REQUIRE(records[i].offset == test_records[i].offset);
+        REQUIRE(records[i].size == test_records[i].data.size());
+        REQUIRE(records[i].data != test_records[i].data.data());
+        REQUIRE(std::equal(records[i].data, records[i].data + records[i].size, image.begin() + records[i].offset));
+    }
+}
+
+std::vector<uint8_t> MakeImage(const std::vector<TestRecord>& test_records, size_t size)
+{
+    std::vector<uint8_t> image(size, 0);
+    for (const TestRecord& record : test_records)
+    {
+        std::copy(record.data.begin(), record.data.end(), image.begin() + record.offset);
+    }
+    return image;
+}
+
+} // namespace
+
+TEST_CASE("FillMemoryPatcher maps values inside and across records", "[fill_memory_2]")
+{
+    // Records out of offset order, with a gap from 80 to 200.
+    const std::vector<TestRecord> test_records = { { 64, MakeData(16, 10) },
+                                                   { 0, MakeData(64, 30) },
+                                                   { 200, MakeData(8, 70) } };
+    const std::vector<TestRecord> original     = test_records;
+
+    std::vector<uint8_t> image = MakeImage(test_records, 208);
+    for (uint64_t offset : { 48, 60, 72, 200 })
+    {
+        MapTestAddress(image.data() + offset);
+    }
+    MapTestHandle(image.data() + 8);
+
+    decode::FillMemoryPatcher patcher(MakeRecords(test_records));
+
+    // Three addresses, 12 bytes apart. The one at 60 spans the records at 0 and 64.
+    REQUIRE(patcher.Patch(
+        MakeRange(format::ResourceValueType::kBufferDeviceAddress, 48, 3, 12), kAddressSize, MapTestAddress));
+    // Exactly the record at 200, the last value that fits.
+    REQUIRE(
+        patcher.Patch(MakeRange(format::ResourceValueType::kBufferDeviceAddress, 200), kAddressSize, MapTestAddress));
+    REQUIRE(patcher.Patch(MakeRange(format::ResourceValueType::kShaderGroupHandle, 8), kHandleSize, MapTestHandle));
+
+    RequireImage(patcher, test_records, image);
+
+    // The fill data of the block is not touched.
+    for (size_t i = 0; i < original.size(); ++i)
+    {
+        REQUIRE(test_records[i].data == original[i].data);
+    }
+}
+
+TEST_CASE("FillMemoryPatcher skips values outside the records", "[fill_memory_2]")
+{
+    // A gap from 80 to 88.
+    const std::vector<TestRecord> test_records = { { 64, MakeData(16, 10) },
+                                                   { 0, MakeData(64, 30) },
+                                                   { 88, MakeData(16, 50) } };
+
+    struct Skip
+    {
+        uint64_t offset;
+        uint32_t value_size;
+    };
+    const Skip skip = GENERATE(Skip{ 76, kAddressSize },  // half inside
+                               Skip{ 60, kHandleSize },   // gap inside
+                               Skip{ 97, kAddressSize },  // one byte past the end
+                               Skip{ 300, kAddressSize }, // outside
+                               Skip{ 0, 200 });           // bigger than all records
+    INFO("offset " << skip.offset);
+
+    decode::FillMemoryPatcher patcher(MakeRecords(test_records));
+
+    bool mapped = false;
+    REQUIRE_FALSE(patcher.Patch(MakeRange(format::ResourceValueType::kBufferDeviceAddress, skip.offset),
+                                skip.value_size,
+                                [&mapped](uint8_t*) { mapped = true; }));
+    REQUIRE_FALSE(mapped);
+    RequireImage(patcher, test_records, MakeImage(test_records, 104));
+}
+
+TEST_CASE("FillMemoryPatcher skips single values of a range", "[fill_memory_2]")
+{
+    // A gap from 80 to 88.
+    const std::vector<TestRecord> test_records = { { 0, MakeData(80, 30) }, { 88, MakeData(16, 50) } };
+
+    // The values at 64 and 96 are inside, the one at 80 is in the gap. All later ones are past the end.
+    const uint32_t count = GENERATE(3u, 0xffffffffu);
+    INFO("count " << count);
+
+    std::vector<uint8_t> image = MakeImage(test_records, 104);
+    MapTestAddress(image.data() + 64);
+    MapTestAddress(image.data() + 96);
+
+    decode::FillMemoryPatcher patcher(MakeRecords(test_records));
+    REQUIRE_FALSE(patcher.Patch(
+        MakeRange(format::ResourceValueType::kBufferDeviceAddress, 64, count, 16), kAddressSize, MapTestAddress));
+    RequireImage(patcher, test_records, image);
+}
+
+TEST_CASE("FillMemoryPatcher rejects overlapping values", "[fill_memory_2]")
+{
+    const std::vector<TestRecord> test_records = { { 0, MakeData(64, 30) } };
+    const uint32_t                stride       = GENERATE(0u, 7u);
+    INFO("stride " << stride);
+
+    decode::FillMemoryPatcher patcher(MakeRecords(test_records));
+    REQUIRE_FALSE(patcher.Patch(
+        MakeRange(format::ResourceValueType::kBufferDeviceAddress, 0, 2, stride), kAddressSize, MapTestAddress));
+    RequireImage(patcher, test_records, MakeImage(test_records, 64));
 }

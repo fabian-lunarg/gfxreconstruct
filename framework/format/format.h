@@ -290,6 +290,16 @@ enum class ResourceValueType : uint8_t
     kIndirectArgumentDispatchRays  = 4,
     kExecuteIndirectCountBuffer    = 5,
     kRaytracingInstanceDescPointer = 6,
+    kBufferDeviceAddress           = 7,
+    kAccelerationStructureAddress  = 8,
+    kShaderGroupHandle             = 9,
+};
+
+// Ids of the modifiers in a FillMemoryCommand2 block. A new id is not a layout change.
+enum class FillMemoryModifierId : uint32_t
+{
+    kUnknown        = 0,
+    kResourceValues = 1,
 };
 
 #pragma pack(push)
@@ -401,8 +411,20 @@ struct FillMemoryCommand2Header
 
 struct FillMemoryModifierHeader
 {
-    uint32_t modifier_id; // Identifies the modifier.
+    uint32_t modifier_id; // FillMemoryModifierId.
     uint64_t size;        // Size of the modifier data after this header.
+};
+
+// 'count' values of one type, starting at 'offset', 'stride' bytes apart.
+// The data of a FillMemoryModifierId::kResourceValues modifier is an array of these. There, offsets are from the start
+// of the mapped pointer, and each value must lie fully inside the records of the block, but may span records.
+struct ResourceValueRange
+{
+    uint64_t offset;
+    HandleId context_id; // Object needed to map the values: the pipeline of a kShaderGroupHandle, otherwise 0.
+    uint32_t count;
+    uint32_t stride; // At least the size of a value, ignored for a single value.
+    uint32_t type;   // ResourceValueType.
 };
 
 struct FillMemoryRecordHeader

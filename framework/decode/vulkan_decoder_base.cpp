@@ -96,6 +96,23 @@ void VulkanDecoderBase::DispatchFillMemoryCommand(
     }
 }
 
+// Reads kResourceValues modifier data, an array of ResourceValueRange. The size must match exactly.
+static bool ReadResourceValueRanges(const uint8_t* data, uint64_t size, std::vector<format::ResourceValueRange>* ranges)
+{
+    if ((size % sizeof(format::ResourceValueRange)) != 0)
+    {
+        return false;
+    }
+
+    for (uint64_t offset = 0; offset < size; offset += sizeof(format::ResourceValueRange))
+    {
+        format::ResourceValueRange range{};
+        util::platform::MemoryCopy(&range, sizeof(range), data + offset, sizeof(range));
+        ranges->push_back(range);
+    }
+    return true;
+}
+
 void VulkanDecoderBase::DispatchFillMemoryCommand2(const format::FillMemoryCommand2Header& command_header,
                                                    const uint8_t*                          data)
 {
@@ -132,15 +149,37 @@ void VulkanDecoderBase::DispatchFillMemoryCommand2(const format::FillMemoryComma
         return true;
     };
 
+    // Unknown modifiers are only collected here. Replay reports them, tools that ignore modifiers stay silent.
+    FillMemoryModifiers modifiers;
     for (uint32_t i = 0; i < command_header.modifier_count; ++i)
     {
         format::FillMemoryModifierHeader modifier_header{};
-        if (!read(&modifier_header, sizeof(modifier_header)) || !skip(modifier_header.size))
+        if (!read(&modifier_header, sizeof(modifier_header)))
         {
             GFXRECON_LOG_WARNING("Ignoring a truncated fill memory 2 meta-data block.");
             return;
         }
-        GFXRECON_LOG_WARNING_ONCE("Ignoring unknown fill memory 2 modifier %u.", modifier_header.modifier_id);
+
+        const uint8_t* modifier_data = data + offset;
+        if (!skip(modifier_header.size))
+        {
+            GFXRECON_LOG_WARNING("Ignoring a truncated fill memory 2 meta-data block.");
+            return;
+        }
+
+        switch (static_cast<format::FillMemoryModifierId>(modifier_header.modifier_id))
+        {
+            case format::FillMemoryModifierId::kResourceValues:
+                if (!ReadResourceValueRanges(modifier_data, modifier_header.size, &modifiers.resource_values))
+                {
+                    GFXRECON_LOG_WARNING("Ignoring a fill memory 2 meta-data block with malformed resource values.");
+                    return;
+                }
+                break;
+            default:
+                modifiers.unknown_ids.push_back(modifier_header.modifier_id);
+                break;
+        }
     }
 
     // reserve from what the block can actually hold, not from a count a corrupt block controls
@@ -168,7 +207,7 @@ void VulkanDecoderBase::DispatchFillMemoryCommand2(const format::FillMemoryComma
 
     for (auto consumer : consumers_)
     {
-        consumer->ProcessFillMemoryCommand2(command_header.memory_id, records);
+        consumer->ProcessFillMemoryCommand2(command_header.memory_id, modifiers, records);
     }
 }
 
