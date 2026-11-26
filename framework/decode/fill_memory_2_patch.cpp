@@ -137,5 +137,53 @@ bool FillMemoryPatcher::PatchValue(uint64_t offset, uint32_t value_size, const M
     return true;
 }
 
+uint32_t GetVulkanResourceValueSize(format::ResourceValueType type)
+{
+    switch (type)
+    {
+        case format::ResourceValueType::kBufferDeviceAddress:
+        case format::ResourceValueType::kAccelerationStructureAddress:
+            return sizeof(VkDeviceAddress);
+        default:
+            // kShaderGroupHandle is not mapped yet.
+            return 0;
+    }
+}
+
+void MapVulkanResourceValue(const VulkanDeviceAddressTracker& address_tracker,
+                            format::ResourceValueType         type,
+                            uint8_t*                          value)
+{
+    VkDeviceAddress address = 0;
+    util::platform::MemoryCopy(&address, sizeof(address), value, sizeof(address));
+    if (address == 0)
+    {
+        return;
+    }
+
+    if (type == format::ResourceValueType::kBufferDeviceAddress)
+    {
+        size_t      offset      = 0;
+        const auto* buffer_info = address_tracker.GetBufferByCaptureDeviceAddress(address, &offset);
+        if ((buffer_info == nullptr) || (buffer_info->replay_address == 0))
+        {
+            return;
+        }
+        address = buffer_info->replay_address + offset;
+    }
+    else if (type == format::ResourceValueType::kAccelerationStructureAddress)
+    {
+        const auto& address_map = address_tracker.GetAccelerationStructureDeviceAddressMap();
+        const auto  entry       = address_map.find(address);
+        if (entry == address_map.end())
+        {
+            return;
+        }
+        address = entry->second;
+    }
+
+    util::platform::MemoryCopy(value, sizeof(address), &address, sizeof(address));
+}
+
 GFXRECON_END_NAMESPACE(decode)
 GFXRECON_END_NAMESPACE(gfxrecon)

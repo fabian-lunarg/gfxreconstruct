@@ -24,6 +24,7 @@
 #define GFXRECON_DECODE_FILL_MEMORY_2_PATCH_H
 
 #include "decode/metadata_consumer_base.h"
+#include "decode/vulkan_device_address_tracker.h"
 #include "format/format.h"
 #include "util/defines.h"
 
@@ -64,6 +65,14 @@ class FillMemoryPatcher
     std::vector<FillMemoryRecord> records_;
     uint64_t                      records_end_{ 0 }; ///< End of the record with the highest end offset.
 };
+
+// Size of a Vulkan resource value that replay can map, or 0.
+uint32_t GetVulkanResourceValueSize(format::ResourceValueType type);
+
+// Maps a capture-time device address to its replay-time address. Leaves null and unknown addresses as they are.
+void MapVulkanResourceValue(const VulkanDeviceAddressTracker& address_tracker,
+                            format::ResourceValueType         type,
+                            uint8_t*                          value);
 
 GFXRECON_END_NAMESPACE(decode)
 GFXRECON_END_NAMESPACE(gfxrecon)
