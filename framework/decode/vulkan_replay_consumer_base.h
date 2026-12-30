@@ -27,6 +27,7 @@
 #define GFXRECON_DECODE_VULKAN_REPLAY_CONSUMER_BASE_H
 
 #include "decode/annotation_handler.h"
+#include "decode/fill_memory_2_patch.h"
 #include "decode/handle_pointer_decoder.h"
 #include "decode/pointer_decoder.h"
 #include "decode/vulkan_screenshot_handler.h"
@@ -2243,6 +2244,11 @@ class VulkanReplayConsumerBase : public VulkanConsumer, public AnnotationHandler
      * @return true if address-replacement features will be used.
      */
     bool UseAddressReplacement(const VulkanDeviceInfo* device_info) const;
+
+    // Maps the shader group handles of a fill. Returns false if some of them could not be mapped.
+    bool PatchShaderGroupHandles(const VulkanDeviceInfo*           device_info,
+                                 const format::ResourceValueRange& range,
+                                 FillMemoryPatcher*                patcher);
 
     bool CanPreserveExternalMemory(const VulkanDeviceInfo* device_info) const;
 

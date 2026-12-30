@@ -744,15 +744,58 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand2(uint64_t               
         const auto     type       = static_cast<format::ResourceValueType>(range.type);
         const uint32_t value_size = GetVulkanResourceValueSize(type);
 
-        if ((value_size == 0) || !patcher.Patch(range, value_size, [&address_tracker, type](uint8_t* value) {
+        bool patched = false;
+        if (type == format::ResourceValueType::kShaderGroupHandle)
+        {
+            patched = PatchShaderGroupHandles(device_info, range, &patcher);
+        }
+        else if (value_size != 0)
+        {
+            patched = patcher.Patch(range, value_size, [&address_tracker, type](uint8_t* value) {
                 MapVulkanResourceValue(address_tracker, type, value);
-            }))
+            });
+        }
+
+        if (!patched)
         {
             GFXRECON_LOG_ERROR_ONCE("Some fill memory resource values could not be mapped. Replay may fail.");
         }
     }
 
     VulkanConsumer::ProcessFillMemoryCommand2(memory_id, modifiers, patcher.GetRecords());
+}
+
+bool VulkanReplayConsumerBase::PatchShaderGroupHandles(const VulkanDeviceInfo*           device_info,
+                                                       const format::ResourceValueRange& range,
+                                                       FillMemoryPatcher*                patcher)
+{
+    const VulkanPipelineInfo*       pipeline_info = object_info_table_->GetVkPipelineInfo(range.context_id);
+    const VulkanPhysicalDeviceInfo* physical_device_info =
+        object_info_table_->GetVkPhysicalDeviceInfo(device_info->parent_id);
+
+    if ((pipeline_info == nullptr) || (physical_device_info == nullptr) ||
+        (physical_device_info->replay_device_info == nullptr))
+    {
+        return false;
+    }
+
+    const auto& capture_properties = physical_device_info->capture_raytracing_properties;
+    const auto& replay_properties  = physical_device_info->replay_device_info->raytracing_properties;
+    if (!capture_properties.has_value() || !replay_properties.has_value())
+    {
+        return false;
+    }
+
+    // The table needs a new layout, which the address replacer builds from the captured handles.
+    const uint32_t handle_size = capture_properties->shaderGroupHandleSize;
+    if (handle_size != replay_properties->shaderGroupHandleSize)
+    {
+        return true;
+    }
+
+    return patcher->Patch(range, handle_size, [pipeline_info, handle_size](uint8_t* value) {
+        MapVulkanShaderGroupHandle(pipeline_info->shader_group_handle_map, handle_size, value);
+    });
 }
 
 void VulkanReplayConsumerBase::ProcessResizeWindowCommand(format::HandleId surface_id, uint32_t width, uint32_t height)

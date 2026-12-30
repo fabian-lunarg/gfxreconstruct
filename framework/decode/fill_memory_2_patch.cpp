@@ -145,7 +145,7 @@ uint32_t GetVulkanResourceValueSize(format::ResourceValueType type)
         case format::ResourceValueType::kAccelerationStructureAddress:
             return sizeof(VkDeviceAddress);
         default:
-            // kShaderGroupHandle is not mapped yet.
+            // kShaderGroupHandle has a device-dependent size, see MapVulkanShaderGroupHandle.
             return 0;
     }
 }
@@ -183,6 +183,26 @@ void MapVulkanResourceValue(const VulkanDeviceAddressTracker& address_tracker,
     }
 
     util::platform::MemoryCopy(value, sizeof(address), &address, sizeof(address));
+}
+
+void MapVulkanShaderGroupHandle(
+    const std::unordered_map<graphics::shader_group_handle_t, graphics::shader_group_handle_t>& handle_map,
+    uint32_t                                                                                    handle_size,
+    uint8_t*                                                                                    value)
+{
+    const auto entry = handle_map.find(graphics::shader_group_handle_t(value, handle_size));
+    if (entry == handle_map.end())
+    {
+        return;
+    }
+
+    const auto second_entry = handle_map.find(entry->second);
+    if ((second_entry != handle_map.end()) && (second_entry->second != entry->second))
+    {
+        return;
+    }
+
+    util::platform::MemoryCopy(value, handle_size, entry->second.data, handle_size);
 }
 
 GFXRECON_END_NAMESPACE(decode)

@@ -33,11 +33,13 @@
 #include "format/format_util.h"
 #include "generated/generated_vulkan_consumer.h"
 #include "generated/generated_vulkan_decoder.h"
+#include "graphics/vulkan_shader_group_handle.h"
 #include "util/compressor.h"
 
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -604,6 +606,38 @@ TEST_CASE("MapVulkanResourceValue maps capture addresses to replay addresses", "
         REQUIRE(result == cases[i].expected);
     }
 
-    // Not mapped yet.
+    // Has its own mapping function.
     REQUIRE(decode::GetVulkanResourceValueSize(Type::kShaderGroupHandle) == 0);
+}
+
+TEST_CASE("MapVulkanShaderGroupHandle maps handles with the map of one pipeline", "[fill_memory_2]")
+{
+    using Handle = graphics::shader_group_handle_t;
+
+    const auto make_handle = [](uint8_t seed) { return Handle(MakeData(kHandleSize, seed).data(), kHandleSize); };
+
+    const std::unordered_map<Handle, Handle> handle_map = {
+        { make_handle(10), make_handle(110) },
+        { make_handle(20), make_handle(30) }, // the replay value is the capture value of the next one
+        { make_handle(30), make_handle(130) },
+        { make_handle(40), make_handle(50) }, // the replay value maps to itself
+        { make_handle(50), make_handle(50) },
+    };
+
+    struct Case
+    {
+        uint8_t input;
+        uint8_t expected;
+    };
+    const Case test_case = GENERATE(Case{ 10, 110 },
+                                    Case{ 20, 20 }, // the address replacer would map 30 again
+                                    Case{ 30, 130 },
+                                    Case{ 40, 50 },
+                                    Case{ 50, 50 },
+                                    Case{ 60, 60 }); // unknown
+    INFO("handle " << static_cast<uint32_t>(test_case.input));
+
+    Handle value = make_handle(test_case.input);
+    decode::MapVulkanShaderGroupHandle(handle_map, kHandleSize, value.data);
+    REQUIRE(value == make_handle(test_case.expected));
 }

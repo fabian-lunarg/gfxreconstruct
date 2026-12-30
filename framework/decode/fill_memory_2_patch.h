@@ -26,10 +26,12 @@
 #include "decode/metadata_consumer_base.h"
 #include "decode/vulkan_device_address_tracker.h"
 #include "format/format.h"
+#include "graphics/vulkan_shader_group_handle.h"
 #include "util/defines.h"
 
 #include <cstdint>
 #include <functional>
+#include <unordered_map>
 #include <vector>
 
 GFXRECON_BEGIN_NAMESPACE(gfxrecon)
@@ -66,13 +68,21 @@ class FillMemoryPatcher
     uint64_t                      records_end_{ 0 }; ///< End of the record with the highest end offset.
 };
 
-// Size of a Vulkan resource value that replay can map, or 0.
+// Size of a Vulkan resource value that MapVulkanResourceValue can map, or 0.
 uint32_t GetVulkanResourceValueSize(format::ResourceValueType type);
 
 // Maps a capture-time device address to its replay-time address. Leaves null and unknown addresses as they are.
 void MapVulkanResourceValue(const VulkanDeviceAddressTracker& address_tracker,
                             format::ResourceValueType         type,
                             uint8_t*                          value);
+
+// Maps a capture-time shader group handle with the capture to replay handles of its pipeline. Leaves unknown handles as
+// they are, and also handles whose replay value the map would change again: the address replacer uses the same map
+// later.
+void MapVulkanShaderGroupHandle(
+    const std::unordered_map<graphics::shader_group_handle_t, graphics::shader_group_handle_t>& handle_map,
+    uint32_t                                                                                    handle_size,
+    uint8_t*                                                                                    value);
 
 GFXRECON_END_NAMESPACE(decode)
 GFXRECON_END_NAMESPACE(gfxrecon)
