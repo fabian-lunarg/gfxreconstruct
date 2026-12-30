@@ -23,6 +23,7 @@
 #include "vulkan_fill_address_modifier.h"
 
 #include "decode/vulkan_pnext_node.h"
+#include "format/format_util.h"
 #include "graphics/vulkan_struct_get_pnext.h"
 #include "util/logging.h"
 #include "util/platform.h"
@@ -74,6 +75,75 @@ bool NormalizeBinding(const Layout& layout, uint32_t* binding, uint32_t* element
         }
     }
     return entry != layout.end();
+}
+
+constexpr uint32_t kGroupHandleSize = graphics::shader_group_handle_t::MAX_HANDLE_SIZE;
+
+// Handles in offset order as ranges, with one range for handles of one pipeline that are evenly spaced.
+std::vector<format::ResourceValueRange> MakeHandleRanges(const std::map<uint64_t, format::HandleId>& handles)
+{
+    std::vector<format::ResourceValueRange> ranges;
+    for (const auto& [offset, pipeline_id] : handles)
+    {
+        if (pipeline_id == format::kNullHandleId)
+        {
+            continue;
+        }
+        if (!ranges.empty() && (ranges.back().context_id == pipeline_id))
+        {
+            auto&          range    = ranges.back();
+            const uint64_t distance = offset - (range.offset + uint64_t{ range.count - 1 } * range.stride);
+            const bool fits = (range.count == 1) ? (distance <= UINT32_MAX) : (distance == uint64_t{ range.stride });
+            if (fits && (distance >= kGroupHandleSize))
+            {
+                range.stride = static_cast<uint32_t>(distance);
+                ++range.count;
+                continue;
+            }
+        }
+        ranges.push_back(
+            { offset, pipeline_id, 1, 0, static_cast<uint32_t>(format::ResourceValueType::kShaderGroupHandle) });
+    }
+    return ranges;
+}
+
+// Writes a whole FillMemoryCommand2 block, not compressed.
+void WriteFillMemory2Block(util::MemoryOutputStream*                      stream,
+                           format::HandleId                               memory_id,
+                           const std::vector<format::ResourceValueRange>& ranges,
+                           const std::vector<decode::FillMemoryRecord>&   records)
+{
+    format::FillMemoryModifierHeader modifier_header{};
+    modifier_header.modifier_id = static_cast<uint32_t>(format::FillMemoryModifierId::kResourceValues);
+    modifier_header.size        = ranges.size() * sizeof(ranges[0]);
+
+    uint64_t payload_size = sizeof(modifier_header) + modifier_header.size;
+    for (const auto& record : records)
+    {
+        payload_size += sizeof(format::FillMemoryRecordHeader) + record.size;
+    }
+
+    format::FillMemoryCommand2Header header{};
+    header.meta_header.block_header.type = format::BlockType::kMetaDataBlock;
+    header.meta_header.block_header.size = format::GetMetaDataBlockBaseSize(header) + payload_size;
+    header.meta_header.meta_data_id =
+        format::MakeMetaDataId(format::ApiFamilyId::ApiFamily_Vulkan, format::MetaDataType::kFillMemoryCommand2);
+    header.thread_id      = 0; // Consumers do not get the thread of a fill.
+    header.memory_id      = memory_id;
+    header.layout_version = format::kFillMemoryCommand2LayoutVersion;
+    header.modifier_count = 1;
+    header.record_count   = static_cast<uint32_t>(records.size());
+    header.payload_size   = payload_size;
+
+    stream->Write(&header, sizeof(header));
+    stream->Write(&modifier_header, sizeof(modifier_header));
+    stream->Write(ranges.data(), static_cast<size_t>(modifier_header.size));
+    for (const auto& record : records)
+    {
+        const format::FillMemoryRecordHeader record_header{ record.offset, record.size };
+        stream->Write(&record_header, sizeof(record_header));
+        stream->Write(record.data, static_cast<size_t>(record.size));
+    }
 }
 
 } // namespace
@@ -185,8 +255,22 @@ bool VulkanFillAddressModifier::CanOptimize()
         GFXRECON_LOG_INFO("Fill address scan:   %" PRIu64 " values are %s", count, kind.c_str());
     }
 
-    // The write pass does not exist yet.
-    return false;
+    // The write pass marks group handles only. Replay cannot yet tell the address replacer to skip marked addresses.
+    size_t handle_count = 0;
+    for (const auto& [block_index, handles] : block_handles_)
+    {
+        handle_count += std::count_if(
+            handles.begin(), handles.end(), [](const auto& handle) { return handle.second != format::kNullHandleId; });
+    }
+    GFXRECON_LOG_INFO(
+        "Fill address scan: %zu shader group handles in %zu fill blocks.", handle_count, block_handles_.size());
+    for (const auto& [outcome, count] : handle_reads_)
+    {
+        GFXRECON_LOG_INFO(
+            "Fill address scan:   %" PRIu64 " shader group handle reads at submit %s", count, outcome.c_str());
+    }
+
+    return handle_count != 0;
 }
 
 void VulkanFillAddressModifier::RecordFill(
@@ -217,17 +301,55 @@ void VulkanFillAddressModifier::ProcessFillMemoryCommand(uint64_t       memory_i
                                                          const uint8_t* data)
 {
     RecordFill(memory_id, offset, size, data, false);
+    MarkHandles(memory_id, {}, { { offset, size, data } });
 }
 
 void VulkanFillAddressModifier::ProcessFillMemoryCommand2(uint64_t                                     memory_id,
                                                           const decode::FillMemoryModifiers&           modifiers,
                                                           const std::vector<decode::FillMemoryRecord>& records)
 {
-    GFXRECON_UNREFERENCED_PARAMETER(modifiers);
     for (const auto& record : records)
     {
         RecordFill(memory_id, record.offset, record.size, record.data, true);
     }
+    MarkHandles(memory_id, modifiers, records);
+}
+
+void VulkanFillAddressModifier::MarkHandles(format::HandleId                             memory_id,
+                                            const decode::FillMemoryModifiers&           modifiers,
+                                            const std::vector<decode::FillMemoryRecord>& records)
+{
+    if (!IsModificationPass())
+    {
+        return;
+    }
+    const auto handles = block_handles_.find(block_index_);
+    if (handles == block_handles_.end())
+    {
+        return;
+    }
+
+    // Unknown modifiers would get lost, and handles marked twice would be mapped twice.
+    const bool has_handles =
+        std::any_of(modifiers.resource_values.begin(), modifiers.resource_values.end(), [](const auto& range) {
+            return range.type == static_cast<uint32_t>(format::ResourceValueType::kShaderGroupHandle);
+        });
+    if (has_handles || !modifiers.unknown_ids.empty())
+    {
+        return;
+    }
+
+    auto ranges = MakeHandleRanges(handles->second);
+    if (ranges.empty())
+    {
+        return;
+    }
+    ranges.insert(ranges.begin(), modifiers.resource_values.begin(), modifiers.resource_values.end());
+
+    util::MemoryOutputStream block;
+    WriteFillMemory2Block(&block, memory_id, ranges, records);
+    CurrentBlockEdit().DropBlock();
+    CurrentBlockEdit().AddMetaCommand(BlockEdit::Position::kBefore, block);
 }
 
 void VulkanFillAddressModifier::Process_vkFreeMemory(const decode::ApiCallInfo& call_info,
@@ -254,6 +376,8 @@ void VulkanFillAddressModifier::RecordDeviceAddress(Args& args)
     {
         auto& end = capture_addresses_[args.result];
         end       = std::max(end, args.result + buffer->second.size);
+
+        address_buffers_[args.result] = buffer->first;
     }
 }
 
@@ -287,6 +411,16 @@ void VulkanFillAddressModifier::Process_vkCreateBuffer(const decode::ApiCallInfo
         return;
     }
     buffers_[*args.pBuffer.GetPointer()].size = args.pCreateInfo.GetPointer()->size;
+}
+
+void VulkanFillAddressModifier::Process_vkDestroyBuffer(const decode::ApiCallInfo&   call_info,
+                                                        decode::args::DestroyBuffer& args)
+{
+    GFXRECON_UNREFERENCED_PARAMETER(call_info);
+    if (!IsModificationPass())
+    {
+        std::erase_if(address_buffers_, [&args](const auto& entry) { return entry.second == args.buffer; });
+    }
 }
 
 void VulkanFillAddressModifier::Process_vkBindBufferMemory(const decode::ApiCallInfo&      call_info,
@@ -407,6 +541,7 @@ void VulkanFillAddressModifier::AddLibraryReferences(format::HandleId           
     }
     auto&       references  = pipeline_references_[pipeline_id];
     const auto* library_ids = library->pLibraries.GetPointer();
+    pipeline_libraries_[pipeline_id].assign(library_ids, library_ids + library->pLibraries.GetLength());
     for (size_t i = 0; i < library->pLibraries.GetLength(); ++i)
     {
         const auto entry = pipeline_references_.find(library_ids[i]);
@@ -482,6 +617,23 @@ void VulkanFillAddressModifier::Process_vkCreateRayTracingPipelinesKHR(const dec
 {
     GFXRECON_UNREFERENCED_PARAMETER(call_info);
     RecordPipelines(args);
+}
+
+void VulkanFillAddressModifier::Process_vkGetRayTracingShaderGroupHandlesKHR(
+    const decode::ApiCallInfo& call_info, decode::args::GetRayTracingShaderGroupHandlesKHR& args)
+{
+    GFXRECON_UNREFERENCED_PARAMETER(call_info);
+    if (IsModificationPass() || args.pData.IsNull())
+    {
+        return;
+    }
+    // The spec sets shaderGroupHandleSize to exactly 32.
+    const size_t   count = std::min<size_t>(args.groupCount, args.pData.GetLength() / kGroupHandleSize);
+    const uint8_t* data  = args.pData.GetPointer();
+    for (size_t i = 0; i < count; ++i)
+    {
+        pipeline_handles_[args.pipeline].insert({ data + i * kGroupHandleSize, kGroupHandleSize });
+    }
 }
 
 void VulkanFillAddressModifier::Process_vkCreateDescriptorSetLayout(const decode::ApiCallInfo&               call_info,
@@ -837,6 +989,157 @@ void VulkanFillAddressModifier::RecordUse(format::HandleId command_buffer_id, Vk
     }
 }
 
+template <typename Args>
+void VulkanFillAddressModifier::RecordTrace(Args& args)
+{
+    RecordUse(args.commandBuffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    if (IsModificationPass())
+    {
+        return;
+    }
+
+    auto& command_buffer = command_buffers_[args.commandBuffer];
+    Trace trace;
+    trace.pipeline_id = command_buffer.bound[VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR].pipeline_id;
+
+    for (const auto* region_decoder : { &args.pRaygenShaderBindingTable,
+                                        &args.pMissShaderBindingTable,
+                                        &args.pHitShaderBindingTable,
+                                        &args.pCallableShaderBindingTable })
+    {
+        const auto* region = region_decoder->GetPointer();
+        if ((region == nullptr) || (region->deviceAddress == 0) || (region->size == 0))
+        {
+            continue;
+        }
+
+        const auto next = address_buffers_.upper_bound(region->deviceAddress);
+        if (next != address_buffers_.begin())
+        {
+            const auto&    entry         = *std::prev(next);
+            const auto&    buffer        = buffers_[entry.second];
+            const uint64_t buffer_offset = region->deviceAddress - entry.first;
+            if ((buffer.memory_id != format::kNullHandleId) && (buffer_offset < buffer.size) &&
+                (region->size <= buffer.size - buffer_offset))
+            {
+                trace.regions.push_back(
+                    { { buffer.memory_id, buffer.memory_offset + buffer_offset }, region->size, region->stride });
+                continue;
+            }
+        }
+        ++handle_reads_["skipped, table region not in a known buffer"];
+    }
+
+    if (command_buffer.traces.empty() || !(command_buffer.traces.back() == trace))
+    {
+        command_buffer.traces.push_back(std::move(trace));
+    }
+}
+
+void VulkanFillAddressModifier::Process_vkCmdTraceRaysKHR(const decode::ApiCallInfo&     call_info,
+                                                          decode::args::CmdTraceRaysKHR& args)
+{
+    GFXRECON_UNREFERENCED_PARAMETER(call_info);
+    RecordTrace(args);
+}
+
+void VulkanFillAddressModifier::Process_vkCmdTraceRaysIndirectKHR(const decode::ApiCallInfo&             call_info,
+                                                                  decode::args::CmdTraceRaysIndirectKHR& args)
+{
+    GFXRECON_UNREFERENCED_PARAMETER(call_info);
+    RecordTrace(args);
+}
+
+void VulkanFillAddressModifier::Process_vkCmdTraceRaysIndirect2KHR(const decode::ApiCallInfo&              call_info,
+                                                                   decode::args::CmdTraceRaysIndirect2KHR& args)
+{
+    GFXRECON_UNREFERENCED_PARAMETER(call_info);
+    RecordUse(args.commandBuffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
+    ++handle_reads_["skipped, table regions in an indirect buffer"];
+}
+
+void VulkanFillAddressModifier::ResolveTrace(const Trace& trace)
+{
+    for (const auto& region : trace.regions)
+    {
+        // A stride of 0 means that all indices use the first record.
+        const uint64_t stride = (region.stride != 0) ? region.stride : region.size;
+        for (uint64_t offset = 0; offset + kGroupHandleSize <= region.size; offset += stride)
+        {
+            AssignHandleWriter(trace.pipeline_id, { region.location.first, region.location.second + offset });
+        }
+    }
+}
+
+void VulkanFillAddressModifier::AssignHandleWriter(format::HandleId pipeline_id, const Location& location)
+{
+    FillWriterMap::Writer   writer;
+    FillWriterMap::Coverage coverage = FillWriterMap::Coverage::kNotWritten;
+    const auto              writers  = writers_.find(location.first);
+    if (writers != writers_.end())
+    {
+        coverage = writers->second.Find(location.second, location.second + kGroupHandleSize, &writer);
+    }
+    if (coverage != FillWriterMap::Coverage::kOneBlock)
+    {
+        ++handle_reads_[(coverage == FillWriterMap::Coverage::kNotWritten) ? "skipped, not written by a fill"
+                                                                           : "skipped, written by more than one block"];
+        return;
+    }
+
+    const graphics::shader_group_handle_t handle(fill_data_.at(location.first).data() + location.second,
+                                                 kGroupHandleSize);
+    if (handle == graphics::shader_group_handle_t{})
+    {
+        ++handle_reads_["skipped, null"];
+        return;
+    }
+    const format::HandleId owner_id = FindHandleOwner(pipeline_id, handle, 0);
+    if (owner_id == format::kNullHandleId)
+    {
+        ++handle_reads_["skipped, not a handle of the bound pipeline"];
+        return;
+    }
+
+    auto& handles              = block_handles_[writer.block_index];
+    const auto [entry, is_new] = handles.try_emplace(location.second - writer.map_offset, owner_id);
+    if (!is_new && (entry->second != owner_id))
+    {
+        // The pipelines can have different replay handles, so leave this one to the address replacer.
+        entry->second = format::kNullHandleId;
+        ++handle_reads_["skipped, read with different pipelines"];
+        return;
+    }
+    ++handle_reads_["given to a fill block"];
+}
+
+format::HandleId VulkanFillAddressModifier::FindHandleOwner(format::HandleId                       pipeline_id,
+                                                            const graphics::shader_group_handle_t& handle,
+                                                            uint32_t                               depth) const
+{
+    const auto handles = pipeline_handles_.find(pipeline_id);
+    if ((handles != pipeline_handles_.end()) && handles->second.contains(handle))
+    {
+        return pipeline_id;
+    }
+
+    // The app can also get the handles from a pipeline library. Libraries can hold libraries.
+    constexpr uint32_t kMaxDepth = 8;
+    const auto         libraries = pipeline_libraries_.find(pipeline_id);
+    if ((libraries != pipeline_libraries_.end()) && (depth < kMaxDepth))
+    {
+        for (const auto library_id : libraries->second)
+        {
+            const format::HandleId owner_id = FindHandleOwner(library_id, handle, depth + 1);
+            if (owner_id != format::kNullHandleId)
+            {
+                return owner_id;
+            }
+        }
+    }
+    return format::kNullHandleId;
+}
+
 void VulkanFillAddressModifier::ResolveUse(const Use& use)
 {
     ++submitted_uses_;
@@ -1004,6 +1307,10 @@ void VulkanFillAddressModifier::ResolveCommandBuffer(format::HandleId command_bu
     for (const auto& use : entry->second.uses)
     {
         ResolveUse(use);
+    }
+    for (const auto& trace : entry->second.traces)
+    {
+        ResolveTrace(trace);
     }
     for (const auto secondary_id : entry->second.secondaries)
     {

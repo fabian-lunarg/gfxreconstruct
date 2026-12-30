@@ -25,12 +25,14 @@
 
 #include "vulkan_modifier_base.h"
 
+#include "graphics/vulkan_shader_group_handle.h"
 #include "util/spirv_parsing_util.h"
 
 #include <map>
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -82,7 +84,10 @@ class FillWriterMap
  * into locations in device memory, and gives each location to the fill block that last wrote it.
  *
  * Scope: single pointers in buffer descriptors. Chains, pointer arrays, push constants, inline
- * uniform blocks, shader binding tables and descriptor buffers are not followed.
+ * uniform blocks and descriptor buffers are not followed.
+ *
+ * It does the same for the shader group handles in the shader binding tables of submitted traces. The
+ * write pass marks these in the fill blocks. The addresses are only counted.
  */
 class VulkanFillAddressModifier : public VulkanModifierBase
 {
@@ -106,6 +111,7 @@ class VulkanFillAddressModifier : public VulkanModifierBase
                                              decode::args::GetBufferDeviceAddressEXT& args) override;
 
     void Process_vkCreateBuffer(const decode::ApiCallInfo& call_info, decode::args::CreateBuffer& args) override;
+    void Process_vkDestroyBuffer(const decode::ApiCallInfo& call_info, decode::args::DestroyBuffer& args) override;
     void Process_vkBindBufferMemory(const decode::ApiCallInfo&      call_info,
                                     decode::args::BindBufferMemory& args) override;
     void Process_vkBindBufferMemory2(const decode::ApiCallInfo&       call_info,
@@ -125,6 +131,8 @@ class VulkanFillAddressModifier : public VulkanModifierBase
                                           decode::args::CreateComputePipelines& args) override;
     void Process_vkCreateRayTracingPipelinesKHR(const decode::ApiCallInfo&                  call_info,
                                                 decode::args::CreateRayTracingPipelinesKHR& args) override;
+    void Process_vkGetRayTracingShaderGroupHandlesKHR(const decode::ApiCallInfo&                        call_info,
+                                                      decode::args::GetRayTracingShaderGroupHandlesKHR& args) override;
 
     void Process_vkCreateDescriptorSetLayout(const decode::ApiCallInfo&               call_info,
                                              decode::args::CreateDescriptorSetLayout& args) override;
@@ -157,6 +165,12 @@ class VulkanFillAddressModifier : public VulkanModifierBase
     void Process_vkCmdExecuteCommands(const decode::ApiCallInfo&        call_info,
                                       decode::args::CmdExecuteCommands& args) override;
 
+    void Process_vkCmdTraceRaysKHR(const decode::ApiCallInfo& call_info, decode::args::CmdTraceRaysKHR& args) override;
+    void Process_vkCmdTraceRaysIndirectKHR(const decode::ApiCallInfo&             call_info,
+                                           decode::args::CmdTraceRaysIndirectKHR& args) override;
+    void Process_vkCmdTraceRaysIndirect2KHR(const decode::ApiCallInfo&              call_info,
+                                            decode::args::CmdTraceRaysIndirect2KHR& args) override;
+
     void Process_vkQueueSubmit(const decode::ApiCallInfo& call_info, decode::args::QueueSubmit& args) override;
     void Process_vkQueueSubmit2(const decode::ApiCallInfo& call_info, decode::args::QueueSubmit2& args) override;
     void Process_vkQueueSubmit2KHR(const decode::ApiCallInfo& call_info, decode::args::QueueSubmit2KHR& args) override;
@@ -188,9 +202,6 @@ class VulkanFillAddressModifier : public VulkanModifierBase
     GFXRECON_FILL_ADDRESS_USE(CmdDispatchIndirect, VK_PIPELINE_BIND_POINT_COMPUTE)
     GFXRECON_FILL_ADDRESS_USE(CmdDispatchBase, VK_PIPELINE_BIND_POINT_COMPUTE)
     GFXRECON_FILL_ADDRESS_USE(CmdDispatchBaseKHR, VK_PIPELINE_BIND_POINT_COMPUTE)
-    GFXRECON_FILL_ADDRESS_USE(CmdTraceRaysKHR, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)
-    GFXRECON_FILL_ADDRESS_USE(CmdTraceRaysIndirectKHR, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)
-    GFXRECON_FILL_ADDRESS_USE(CmdTraceRaysIndirect2KHR, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR)
 #undef GFXRECON_FILL_ADDRESS_USE
 
 // Calls that set state this pass does not follow: count them, so the summary shows what it missed.
@@ -268,10 +279,30 @@ class VulkanFillAddressModifier : public VulkanModifierBase
         bool operator==(const Use& other) const = default;
     };
 
+    /// One region of a shader binding table.
+    struct TableRegion
+    {
+        Location location;
+        uint64_t size{ 0 };
+        uint64_t stride{ 0 };
+
+        bool operator==(const TableRegion& other) const = default;
+    };
+
+    /// The shader binding table a trace reads, and the pipeline its group handles belong to.
+    struct Trace
+    {
+        format::HandleId         pipeline_id{ format::kNullHandleId };
+        std::vector<TableRegion> regions;
+
+        bool operator==(const Trace& other) const = default;
+    };
+
     struct TrackedCommandBuffer
     {
         std::map<VkPipelineBindPoint, Use> bound;
         std::vector<Use>                   uses;
+        std::vector<Trace>                 traces;
         std::vector<format::HandleId>      secondaries;
     };
 
@@ -306,6 +337,16 @@ class VulkanFillAddressModifier : public VulkanModifierBase
     void ResolveCommandBuffer(format::HandleId command_buffer_id, uint32_t depth);
     void ResolveUse(const Use& use);
 
+    template <typename Args>
+    void RecordTrace(Args& args);
+    void ResolveTrace(const Trace& trace);
+    void AssignHandleWriter(format::HandleId pipeline_id, const Location& location);
+    format::HandleId
+    FindHandleOwner(format::HandleId pipeline_id, const graphics::shader_group_handle_t& handle, uint32_t depth) const;
+    void MarkHandles(format::HandleId                             memory_id,
+                     const decode::FillMemoryModifiers&           modifiers,
+                     const std::vector<decode::FillMemoryRecord>& records);
+
     std::unordered_map<format::HandleId, TrackedBuffer>              buffers_;
     std::unordered_map<format::HandleId, uint64_t>                   map_offsets_;
     std::unordered_map<format::HandleId, References>                 module_references_;
@@ -321,6 +362,16 @@ class VulkanFillAddressModifier : public VulkanModifierBase
     std::unordered_map<format::HandleId, FillWriterMap>        writers_;
     std::unordered_map<format::HandleId, std::vector<uint8_t>> fill_data_; ///< Last fill data, by memory offset.
     std::map<VkDeviceAddress, VkDeviceAddress> capture_addresses_;         ///< Buffer address ranges, begin to end.
+
+    std::map<VkDeviceAddress, format::HandleId>                         address_buffers_; ///< Live buffers by address.
+    std::unordered_map<format::HandleId, std::vector<format::HandleId>> pipeline_libraries_;
+    std::unordered_map<format::HandleId, std::unordered_set<graphics::shader_group_handle_t>> pipeline_handles_;
+
+    /// Group handles per fill block: offset from the mapped pointer to the pipeline that returned the handle. The null
+    /// id marks a handle that traces read with different pipelines.
+    std::map<uint64_t, std::map<uint64_t, format::HandleId>> block_handles_;
+
+    std::map<std::string, uint64_t> handle_reads_; ///< Shader binding table records read at submit, by outcome.
 
     /// Pointer locations per FillMemoryCommand2 block, as offsets from the mapped pointer.
     std::map<uint64_t, std::set<uint64_t>> block_values_;
