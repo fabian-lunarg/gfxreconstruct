@@ -925,7 +925,8 @@ void VulkanAddressReplacer::ProcessCmdTraceRays(
     VkStridedDeviceAddressRegionKHR*                                                            hit_sbt,
     VkStridedDeviceAddressRegionKHR*                                                            callable_sbt,
     const decode::VulkanDeviceAddressTracker&                                                   address_tracker,
-    const std::unordered_map<graphics::shader_group_handle_t, graphics::shader_group_handle_t>& group_handle_map)
+    const std::unordered_map<graphics::shader_group_handle_t, graphics::shader_group_handle_t>& group_handle_map,
+    bool                                                                                        group_handles_mapped)
 {
     GFXRECON_ASSERT(device_table_ != nullptr);
 
@@ -990,6 +991,21 @@ void VulkanAddressReplacer::ProcessCmdTraceRays(
     address_remap(miss_sbt);
     address_remap(hit_sbt);
     address_remap(callable_sbt);
+
+    if (group_handles_mapped)
+    {
+        const auto valid_region = [this](const VkStridedDeviceAddressRegionKHR* region) {
+            return (region->size == 0) ||
+                   ((region->deviceAddress % replay_ray_properties_->shaderGroupBaseAlignment == 0) &&
+                    (region->stride % replay_ray_properties_->shaderGroupHandleAlignment == 0) &&
+                    (region->stride <= replay_ray_properties_->maxShaderGroupStride));
+        };
+        if ((capture_ray_properties_->shaderGroupHandleSize == replay_ray_properties_->shaderGroupHandleSize) &&
+            valid_region(raygen_sbt) && valid_region(miss_sbt) && valid_region(hit_sbt) && valid_region(callable_sbt))
+        {
+            return;
+        }
+    }
 
     if (!valid_sbt_alignment_ || !valid_group_handles)
     {

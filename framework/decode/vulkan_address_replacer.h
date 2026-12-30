@@ -213,6 +213,8 @@ class VulkanAddressReplacer
      * @param callable_sbt          ray-callable sbt
      * @param address_tracker       const reference to a VulkanDeviceAddressTracker, used for mapping device-addresses
      * @param group_handle_map      a map from capture- to replay-time group-handles
+     * @param group_handles_mapped  true if the SBT already contains replay-time group-handles. It is then used
+     * in-place, if its addresses and strides are valid for the replay-device.
      */
     void ProcessCmdTraceRays(
         const VulkanCommandBufferInfo*                                                              command_buffer_info,
@@ -221,7 +223,8 @@ class VulkanAddressReplacer
         VkStridedDeviceAddressRegionKHR*                                                            hit_sbt,
         VkStridedDeviceAddressRegionKHR*                                                            callable_sbt,
         const decode::VulkanDeviceAddressTracker&                                                   address_tracker,
-        const std::unordered_map<graphics::shader_group_handle_t, graphics::shader_group_handle_t>& group_handle_map);
+        const std::unordered_map<graphics::shader_group_handle_t, graphics::shader_group_handle_t>& group_handle_map,
+        bool group_handles_mapped);
 
     /**
      * @brief   ProcessCmdBuildAccelerationStructuresKHR will check

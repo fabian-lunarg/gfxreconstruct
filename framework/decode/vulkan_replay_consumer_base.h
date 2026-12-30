@@ -65,11 +65,13 @@
 #include <bitset>
 #include <cassert>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <vulkan/vulkan_core.h>
 
@@ -2245,10 +2247,17 @@ class VulkanReplayConsumerBase : public VulkanConsumer, public AnnotationHandler
      */
     bool UseAddressReplacement(const VulkanDeviceInfo* device_info) const;
 
-    // Maps the shader group handles of a fill. Returns false if some of them could not be mapped.
-    bool PatchShaderGroupHandles(const VulkanDeviceInfo*           device_info,
-                                 const format::ResourceValueRange& range,
-                                 FillMemoryPatcher*                patcher);
+    // Maps the shader group handles of a fill, and adds the offset and the pipeline of each mapped one to
+    // mapped_handles. Returns false if some of them could not be mapped.
+    bool PatchShaderGroupHandles(const VulkanDeviceInfo*                             device_info,
+                                 const format::ResourceValueRange&                   range,
+                                 FillMemoryPatcher*                                  patcher,
+                                 std::vector<std::pair<uint64_t, format::HandleId>>* mapped_handles);
+
+    // True if fills already mapped all shader group handles in the regions, for the pipeline. Takes captured addresses.
+    bool AreShaderGroupHandlesMapped(const VulkanDeviceAddressTracker&                             address_tracker,
+                                     format::HandleId                                              pipeline_id,
+                                     std::initializer_list<const VkStridedDeviceAddressRegionKHR*> regions) const;
 
     bool CanPreserveExternalMemory(const VulkanDeviceInfo* device_info) const;
 

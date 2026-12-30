@@ -443,7 +443,7 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand(uint64_t       memory_id
     VkResult result = VK_ERROR_INITIALIZATION_FAILED;
 
     // We need to find the device memory associated with this ID, and then lookup its mapped pointer.
-    const VulkanDeviceMemoryInfo* memory_info = object_info_table_->GetVkDeviceMemoryInfo(memory_id);
+    VulkanDeviceMemoryInfo* memory_info = object_info_table_->GetVkDeviceMemoryInfo(memory_id);
 
     if (memory_info != nullptr)
     {
@@ -451,6 +451,15 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand(uint64_t       memory_id
 
         if (allocator != nullptr)
         {
+            const auto get_handle_map =
+                [this](format::HandleId pipeline_id) -> const VulkanMappedGroupHandles::HandleMap* {
+                const VulkanPipelineInfo* pipeline_info = object_info_table_->GetVkPipelineInfo(pipeline_id);
+                return (pipeline_info != nullptr) ? &pipeline_info->shader_group_handle_map : nullptr;
+            };
+            std::vector<uint8_t> mapped_data;
+            data = memory_info->mapped_group_handles.MapFill(
+                memory_info->map_offset + offset, size, data, get_handle_map, &mapped_data);
+
             result = allocator->WriteMappedMemoryRange(memory_info->allocator_data, offset, size, data);
         }
         else
@@ -718,8 +727,8 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand2(uint64_t               
         return;
     }
 
-    const VulkanDeviceMemoryInfo* memory_info = object_info_table_->GetVkDeviceMemoryInfo(memory_id);
-    const VulkanDeviceInfo*       device_info =
+    VulkanDeviceMemoryInfo* memory_info = object_info_table_->GetVkDeviceMemoryInfo(memory_id);
+    const VulkanDeviceInfo* device_info =
         (memory_info != nullptr) ? object_info_table_->GetVkDeviceInfo(memory_info->parent_id) : nullptr;
 
     if (device_info == nullptr)
@@ -738,6 +747,9 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand2(uint64_t               
 
     const auto& address_tracker = GetDeviceAddressTracker(device_info);
 
+    // The mapped handles, as offset from the mapped pointer and pipeline.
+    std::vector<std::pair<uint64_t, format::HandleId>> mapped_handles;
+
     FillMemoryPatcher patcher(records);
     for (const format::ResourceValueRange& range : modifiers.resource_values)
     {
@@ -747,7 +759,7 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand2(uint64_t               
         bool patched = false;
         if (type == format::ResourceValueType::kShaderGroupHandle)
         {
-            patched = PatchShaderGroupHandles(device_info, range, &patcher);
+            patched = PatchShaderGroupHandles(device_info, range, &patcher, &mapped_handles);
         }
         else if (value_size != 0)
         {
@@ -762,12 +774,26 @@ void VulkanReplayConsumerBase::ProcessFillMemoryCommand2(uint64_t               
         }
     }
 
+    // Forget what the handles replace before the write, which maps handles at known places again.
+    for (const auto& [offset, pipeline_id] : mapped_handles)
+    {
+        const uint64_t begin = memory_info->map_offset + offset;
+        memory_info->mapped_group_handles.Remove(begin, begin + VulkanMappedGroupHandles::kHandleSize);
+    }
+
     VulkanConsumer::ProcessFillMemoryCommand2(memory_id, modifiers, patcher.GetRecords());
+
+    for (const auto& [offset, pipeline_id] : mapped_handles)
+    {
+        memory_info->mapped_group_handles.Add(memory_info->map_offset + offset, pipeline_id);
+    }
 }
 
-bool VulkanReplayConsumerBase::PatchShaderGroupHandles(const VulkanDeviceInfo*           device_info,
-                                                       const format::ResourceValueRange& range,
-                                                       FillMemoryPatcher*                patcher)
+bool VulkanReplayConsumerBase::PatchShaderGroupHandles(
+    const VulkanDeviceInfo*                             device_info,
+    const format::ResourceValueRange&                   range,
+    FillMemoryPatcher*                                  patcher,
+    std::vector<std::pair<uint64_t, format::HandleId>>* mapped_handles)
 {
     const VulkanPipelineInfo*       pipeline_info = object_info_table_->GetVkPipelineInfo(range.context_id);
     const VulkanPhysicalDeviceInfo* physical_device_info =
@@ -793,9 +819,71 @@ bool VulkanReplayConsumerBase::PatchShaderGroupHandles(const VulkanDeviceInfo*  
         return true;
     }
 
-    return patcher->Patch(range, handle_size, [pipeline_info, handle_size](uint8_t* value) {
-        MapVulkanShaderGroupHandle(pipeline_info->shader_group_handle_map, handle_size, value);
-    });
+    // Overlapping handles would be mapped twice.
+    if ((range.count > 1) && (range.stride < handle_size))
+    {
+        return false;
+    }
+
+    // Stop at the first handle outside the records, so a corrupt count does not keep this loop busy.
+    format::ResourceValueRange single = range;
+    single.count                      = 1;
+    for (uint32_t i = 0; i < range.count; ++i)
+    {
+        single.offset = range.offset + uint64_t{ i } * range.stride;
+
+        bool mapped = false;
+        if (!patcher->Patch(single, handle_size, [pipeline_info, handle_size, &mapped](uint8_t* value) {
+                mapped = MapVulkanShaderGroupHandle(pipeline_info->shader_group_handle_map, handle_size, value);
+            }))
+        {
+            return false;
+        }
+        if (mapped)
+        {
+            mapped_handles->emplace_back(single.offset, range.context_id);
+        }
+    }
+    return true;
+}
+
+bool VulkanReplayConsumerBase::AreShaderGroupHandlesMapped(
+    const VulkanDeviceAddressTracker&                             address_tracker,
+    format::HandleId                                              pipeline_id,
+    std::initializer_list<const VkStridedDeviceAddressRegionKHR*> regions) const
+{
+    // The GPU could write captured handles into such a buffer.
+    constexpr VkBufferUsageFlags kWritableUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                  VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+
+    for (const VkStridedDeviceAddressRegionKHR* region : regions)
+    {
+        if (region->size == 0)
+        {
+            continue;
+        }
+
+        size_t      buffer_offset = 0;
+        const auto* buffer_info =
+            address_tracker.GetBufferByCaptureDeviceAddress(region->deviceAddress, &buffer_offset);
+
+        // A buffer without the table usage bit has its usage in a pNext struct, which is not tracked.
+        if ((buffer_info == nullptr) || ((buffer_info->usage & kWritableUsage) != 0) ||
+            ((buffer_info->usage & VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR) == 0))
+        {
+            return false;
+        }
+
+        const auto* memory_info = object_info_table_->GetVkDeviceMemoryInfo(buffer_info->memory_id);
+        if ((memory_info == nullptr) ||
+            !memory_info->mapped_group_handles.Covers(
+                buffer_info->memory_offset + buffer_offset, region->size, region->stride, pipeline_id))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 void VulkanReplayConsumerBase::ProcessResizeWindowCommand(format::HandleId surface_id, uint32_t width, uint32_t height)
@@ -6931,6 +7019,8 @@ VkResult VulkanReplayConsumerBase::OverrideMapMemory(PFN_vkMapMemory         fun
     auto allocator = device_info->allocator.get();
     assert(allocator != nullptr);
 
+    memory_info->map_offset = offset;
+
     return allocator->MapMemory(memory_info->handle, offset, size, flags, ppData, memory_info->allocator_data);
 }
 
@@ -7070,7 +7160,8 @@ VkResult VulkanReplayConsumerBase::OverrideBindBufferMemory(PFN_vkBindBufferMemo
 
     if (result == VK_SUCCESS)
     {
-        buffer_info->memory_id = memory_info->capture_id;
+        buffer_info->memory_id     = memory_info->capture_id;
+        buffer_info->memory_offset = memoryOffset;
     }
     else if (original_result == VK_SUCCESS)
     {
@@ -7142,6 +7233,7 @@ VkResult VulkanReplayConsumerBase::OverrideBindBufferMemory2(
             {
                 buffer_info->memory_property_flags = memory_property_flags[i];
                 buffer_info->memory_id             = replay_bind_meta_infos[i].memory;
+                buffer_info->memory_offset         = replay_bind_infos[i].memoryOffset;
             }
         }
     }
@@ -12712,13 +12804,22 @@ void VulkanReplayConsumerBase::OverrideCmdTraceRaysKHR(
                 command_buffer_info->bound_pipelines[VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR]);
             GFXRECON_ASSERT(bound_pipeline != nullptr)
 
+            // before the replacer changes the addresses
+            const bool group_handles_mapped = AreShaderGroupHandlesMapped(address_tracker,
+                                                                          bound_pipeline->capture_id,
+                                                                          { in_pRaygenShaderBindingTable,
+                                                                            in_pMissShaderBindingTable,
+                                                                            in_pHitShaderBindingTable,
+                                                                            in_pCallableShaderBindingTable });
+
             address_replacer.ProcessCmdTraceRays(command_buffer_info,
                                                  in_pRaygenShaderBindingTable,
                                                  in_pMissShaderBindingTable,
                                                  in_pHitShaderBindingTable,
                                                  in_pCallableShaderBindingTable,
                                                  address_tracker,
-                                                 bound_pipeline->shader_group_handle_map);
+                                                 bound_pipeline->shader_group_handle_map,
+                                                 group_handles_mapped);
         }
 
         func(commandBuffer,
@@ -12761,13 +12862,22 @@ void VulkanReplayConsumerBase::OverrideCmdTraceRaysIndirectKHR(
                 command_buffer_info->bound_pipelines[VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR]);
             GFXRECON_ASSERT(bound_pipeline != nullptr)
 
+            // before the replacer changes the addresses
+            const bool group_handles_mapped = AreShaderGroupHandlesMapped(address_tracker,
+                                                                          bound_pipeline->capture_id,
+                                                                          { in_pRaygenShaderBindingTable,
+                                                                            in_pMissShaderBindingTable,
+                                                                            in_pHitShaderBindingTable,
+                                                                            in_pCallableShaderBindingTable });
+
             address_replacer.ProcessCmdTraceRays(command_buffer_info,
                                                  in_pRaygenShaderBindingTable,
                                                  in_pMissShaderBindingTable,
                                                  in_pHitShaderBindingTable,
                                                  in_pCallableShaderBindingTable,
                                                  address_tracker,
-                                                 bound_pipeline->shader_group_handle_map);
+                                                 bound_pipeline->shader_group_handle_map,
+                                                 group_handles_mapped);
 
             // remap indirect buffer-address
             auto* indirect_buffer_info = address_tracker.GetBufferByCaptureDeviceAddress(indirectDeviceAddress);
@@ -15952,7 +16062,9 @@ VkResult VulkanReplayConsumerBase::OverrideMapMemory2(PFN_vkMapMemory2          
     auto allocator = device_info->allocator.get();
     GFXRECON_ASSERT(allocator != nullptr);
 
-    const auto* memory_info = object_info_table_->GetVkDeviceMemoryInfo(meta_memory_map_info->memory);
+    auto* memory_info = object_info_table_->GetVkDeviceMemoryInfo(meta_memory_map_info->memory);
+
+    memory_info->map_offset = memory_map_info->offset;
 
     return allocator->MapMemory2(memory_map_info, ppData, memory_info->allocator_data);
 }

@@ -24,6 +24,7 @@
 #ifndef GFXRECON_DECODE_VULKAN_OBJECT_INFO_H
 #define GFXRECON_DECODE_VULKAN_OBJECT_INFO_H
 
+#include "decode/vulkan_mapped_group_handles.h"
 #include "decode/vulkan_resource_allocator.h"
 #include "decode/window.h"
 #include "format/format.h"
@@ -464,6 +465,11 @@ struct VulkanDeviceMemoryInfo : public VulkanObjectInfo<VkDeviceMemory>
 {
     VulkanResourceAllocator*            allocator{ nullptr };
     VulkanResourceAllocator::MemoryData allocator_data{ 0 };
+
+    // Offset of the last vkMapMemory. Fill offsets are from there.
+    VkDeviceSize map_offset{ 0 };
+
+    VulkanMappedGroupHandles mapped_group_handles;
 };
 
 struct VulkanAccelerationStructureKHRInfo;
@@ -479,6 +485,9 @@ struct VulkanBufferInfo : public VulkanObjectInfo<VkBuffer>
 
     // Capture ID of the memory the buffer is bound to. It is not cleared when the memory is freed
     format::HandleId memory_id{ format::kNullHandleId };
+
+    // Capture-time offset in that memory
+    VkDeviceSize memory_offset{ 0 };
 
     std::vector<VkMemoryPropertyFlags> sparse_memory_property_flags;
 

@@ -78,8 +78,8 @@ void MapVulkanResourceValue(const VulkanDeviceAddressTracker& address_tracker,
 
 // Maps a capture-time shader group handle with the capture to replay handles of its pipeline. Leaves unknown handles as
 // they are, and also handles whose replay value the map would change again: the address replacer uses the same map
-// later.
-void MapVulkanShaderGroupHandle(
+// later. Returns true if the handle was mapped.
+bool MapVulkanShaderGroupHandle(
     const std::unordered_map<graphics::shader_group_handle_t, graphics::shader_group_handle_t>& handle_map,
     uint32_t                                                                                    handle_size,
     uint8_t*                                                                                    value);

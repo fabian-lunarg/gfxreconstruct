@@ -28,6 +28,7 @@
 #include "decode/block_parser.h"
 #include "decode/fill_memory_2_patch.h"
 #include "decode/vulkan_device_address_tracker.h"
+#include "decode/vulkan_mapped_group_handles.h"
 #include "decode/vulkan_object_info_table.h"
 #include "format/format.h"
 #include "format/format_util.h"
@@ -637,7 +638,90 @@ TEST_CASE("MapVulkanShaderGroupHandle maps handles with the map of one pipeline"
                                     Case{ 60, 60 }); // unknown
     INFO("handle " << static_cast<uint32_t>(test_case.input));
 
-    Handle value = make_handle(test_case.input);
-    decode::MapVulkanShaderGroupHandle(handle_map, kHandleSize, value.data);
+    Handle     value  = make_handle(test_case.input);
+    const bool mapped = decode::MapVulkanShaderGroupHandle(handle_map, kHandleSize, value.data);
     REQUIRE(value == make_handle(test_case.expected));
+    REQUIRE(mapped == ((test_case.input != 20) && (test_case.input != 60)));
+}
+
+TEST_CASE("VulkanMappedGroupHandles covers regions of one pipeline only", "[fill_memory_2]")
+{
+    decode::VulkanMappedGroupHandles handles;
+    handles.Add(64, 1);
+    handles.Add(128, 1);
+    handles.Add(192, 2);
+
+    REQUIRE(handles.Covers(64, 32, 32, 1));
+    REQUIRE(handles.Covers(64, 128, 64, 1));
+    REQUIRE(handles.Covers(64, 128, 0, 1));        // only the first record is used
+    REQUIRE(handles.Covers(64, 64 + 31, 64, 1));   // no room for a second handle
+    REQUIRE_FALSE(handles.Covers(64, 96, 32, 1));  // no handle at 96
+    REQUIRE_FALSE(handles.Covers(64, 192, 64, 1)); // the last one belongs to pipeline 2
+    REQUIRE_FALSE(handles.Covers(64, 32, 32, 2));
+    REQUIRE_FALSE(handles.Covers(72, 32, 32, 1));
+    REQUIRE_FALSE(handles.Covers(64, 16, 16, 1)); // smaller than a handle
+
+    // Overlaps the last byte of the one at 64 and the first byte of the one at 128.
+    handles.Remove(95, 129);
+    REQUIRE_FALSE(handles.Covers(64, 32, 32, 1));
+    REQUIRE_FALSE(handles.Covers(128, 32, 32, 1));
+    REQUIRE(handles.Covers(192, 32, 32, 2));
+
+    // Touches it at both ends only.
+    handles.Remove(0, 192);
+    handles.Remove(224, 300);
+    REQUIRE(handles.Covers(192, 32, 32, 2));
+}
+
+TEST_CASE("VulkanMappedGroupHandles maps handles in fills without marks", "[fill_memory_2]")
+{
+    using Handles = decode::VulkanMappedGroupHandles;
+    using Handle  = graphics::shader_group_handle_t;
+
+    const auto make_handle = [](uint8_t seed) { return Handle(MakeData(kHandleSize, seed).data(), kHandleSize); };
+
+    const Handles::HandleMap handle_map     = { { make_handle(10), make_handle(110) } };
+    const auto               get_handle_map = [&handle_map](format::HandleId pipeline_id) {
+        return (pipeline_id == 1) ? &handle_map : nullptr;
+    };
+
+    Handles handles;
+    handles.Add(100, 1);
+    handles.Add(164, 1);
+    handles.Add(228, 2); // the pipeline is gone
+
+    std::vector<uint8_t> storage;
+
+    SECTION("a fill next to the handles is not copied")
+    {
+        const std::vector<uint8_t> data = MakeData(32, 10);
+        REQUIRE(handles.MapFill(132, data.size(), data.data(), get_handle_map, &storage) == data.data());
+        REQUIRE(handles.Covers(100, 96, 64, 1));
+    }
+
+    SECTION("known handles are mapped, places with other data are removed")
+    {
+        // Offsets 90 to 270: a known handle at 100, other data at 164, a known handle at 228.
+        std::vector<uint8_t> data = MakeData(180, 50);
+        std::memcpy(data.data() + 10, make_handle(10).data, kHandleSize);
+        std::memcpy(data.data() + 138, make_handle(10).data, kHandleSize);
+        const std::vector<uint8_t> original = data;
+        std::vector<uint8_t>       expected = data;
+        std::memcpy(expected.data() + 10, make_handle(110).data, kHandleSize);
+
+        const uint8_t* result = handles.MapFill(90, data.size(), data.data(), get_handle_map, &storage);
+        REQUIRE(std::vector<uint8_t>(result, result + data.size()) == expected);
+        REQUIRE(data == original);
+        REQUIRE(handles.Covers(100, 32, 32, 1));
+        REQUIRE_FALSE(handles.Covers(164, 32, 32, 1));
+        REQUIRE_FALSE(handles.Covers(228, 32, 32, 2));
+    }
+
+    SECTION("a handle that is overwritten in part is removed")
+    {
+        const std::vector<uint8_t> data = MakeData(33, 10);
+        REQUIRE(handles.MapFill(131, data.size(), data.data(), get_handle_map, &storage) == data.data());
+        REQUIRE_FALSE(handles.Covers(100, 32, 32, 1));
+        REQUIRE(handles.Covers(164, 32, 32, 1));
+    }
 }
