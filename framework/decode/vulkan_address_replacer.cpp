@@ -483,8 +483,11 @@ void VulkanAddressReplacer::ResolveBufferAddresses(VulkanCommandBufferInfo*     
                     continue;
                 }
 
-                auto* found_buffer_info = address_tracker.GetBufferByCaptureDeviceAddress(buffer_address);
-                bool  already_replaced  = false;
+                // a resolved pointer holds a replay-address, which can also be inside a foreign capture-range
+                const bool is_resolved = IsResolvedAddress(buffer_info->resolved_locations, chain.offset);
+                auto*      found_buffer_info =
+                    is_resolved ? nullptr : address_tracker.GetBufferByCaptureDeviceAddress(buffer_address);
+                bool already_replaced = false;
 
                 // consider already replaced address
                 if (found_buffer_info == nullptr)
@@ -506,7 +509,11 @@ void VulkanAddressReplacer::ResolveBufferAddresses(VulkanCommandBufferInfo*     
 
                     for (; address + sizeof(VkDeviceAddress) <= range_end; address += chain.stride)
                     {
-                        command_buffer_info->addresses_to_replace.insert(address);
+                        if (!IsResolvedAddress(found_buffer_info->resolved_locations,
+                                               address - found_buffer_info->replay_address))
+                        {
+                            command_buffer_info->addresses_to_replace.insert(address);
+                        }
 
                         if (chain.stride == 0)
                         {
@@ -837,14 +844,20 @@ void VulkanAddressReplacer::ProcessCmdBindDescriptorSets(VulkanCommandBufferInfo
                     VkDeviceAddress address = buffer_info->replay_address + offset;
                     VkDeviceAddress range_end =
                         address + std::min<VkDeviceSize>(buffer_info->size - offset, desc_buffer_info.range);
-                    command_buffer_info->addresses_to_replace.insert(address);
+                    const auto collect_address = [command_buffer_info, buffer_info](VkDeviceAddress location) {
+                        if (!IsResolvedAddress(buffer_info->resolved_locations, location - buffer_info->replay_address))
+                        {
+                            command_buffer_info->addresses_to_replace.insert(location);
+                        }
+                    };
+                    collect_address(address);
 
                     if (buffer_ref_info.array_stride)
                     {
                         address += buffer_ref_info.array_stride;
                         for (; address < range_end; address += buffer_ref_info.array_stride)
                         {
-                            command_buffer_info->addresses_to_replace.insert(address);
+                            collect_address(address);
                         }
                     }
                 }

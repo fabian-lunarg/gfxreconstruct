@@ -22,6 +22,7 @@
 
 #include "decode/vulkan_resource_aliasing_groups.h"
 
+#include "util/base64.h"
 #include "util/logging.h"
 #include "util/platform.h"
 
@@ -33,118 +34,6 @@
 
 GFXRECON_BEGIN_NAMESPACE(gfxrecon)
 GFXRECON_BEGIN_NAMESPACE(decode)
-
-static constexpr char kBase64Alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-static std::string Base64Encode(const std::vector<uint8_t>& bytes)
-{
-    std::string text;
-    text.reserve(((bytes.size() + 2) / 3) * 4);
-
-    for (size_t offset = 0; offset < bytes.size(); offset += 3)
-    {
-        const size_t count = std::min<size_t>(3, bytes.size() - offset);
-
-        uint32_t chunk = static_cast<uint32_t>(bytes[offset]) << 16;
-        if (count > 1)
-        {
-            chunk |= static_cast<uint32_t>(bytes[offset + 1]) << 8;
-        }
-        if (count > 2)
-        {
-            chunk |= static_cast<uint32_t>(bytes[offset + 2]);
-        }
-
-        text.push_back(kBase64Alphabet[(chunk >> 18) & 0x3f]);
-        text.push_back(kBase64Alphabet[(chunk >> 12) & 0x3f]);
-        text.push_back((count > 1) ? kBase64Alphabet[(chunk >> 6) & 0x3f] : '=');
-        text.push_back((count > 2) ? kBase64Alphabet[chunk & 0x3f] : '=');
-    }
-
-    return text;
-}
-
-// The value of one base64 character, or a negative number for a character outside the alphabet.
-static int32_t Base64Value(char character)
-{
-    if ((character >= 'A') && (character <= 'Z'))
-    {
-        return character - 'A';
-    }
-    if ((character >= 'a') && (character <= 'z'))
-    {
-        return character - 'a' + 26;
-    }
-    if ((character >= '0') && (character <= '9'))
-    {
-        return character - '0' + 52;
-    }
-    if (character == '+')
-    {
-        return 62;
-    }
-    if (character == '/')
-    {
-        return 63;
-    }
-    return -1;
-}
-
-static bool Base64Decode(const std::string& text, std::vector<uint8_t>& bytes)
-{
-    bytes.clear();
-
-    if ((text.size() % 4) != 0)
-    {
-        return false;
-    }
-
-    bytes.reserve((text.size() / 4) * 3);
-
-    for (size_t offset = 0; offset < text.size(); offset += 4)
-    {
-        uint32_t chunk   = 0;
-        size_t   padding = 0;
-
-        for (size_t index = 0; index < 4; ++index)
-        {
-            const char character = text[offset + index];
-            int32_t    value     = 0;
-
-            if (character == '=')
-            {
-                // Padding takes at most the last two characters of the last group.
-                if (((offset + 4) != text.size()) || (index < 2))
-                {
-                    return false;
-                }
-                ++padding;
-            }
-            else
-            {
-                value = Base64Value(character);
-                if ((value < 0) || (padding != 0))
-                {
-                    return false;
-                }
-            }
-
-            chunk = (chunk << 6) | static_cast<uint32_t>(value);
-        }
-
-        bytes.push_back(static_cast<uint8_t>((chunk >> 16) & 0xff));
-        if (padding < 2)
-        {
-            bytes.push_back(static_cast<uint8_t>((chunk >> 8) & 0xff));
-        }
-        if (padding < 1)
-        {
-            bytes.push_back(static_cast<uint8_t>(chunk & 0xff));
-        }
-    }
-
-    return true;
-}
 
 // Whether the bytes are one complete resource aliasing groups meta-data block, and for which device.
 static bool IsResourceAliasingGroupsBlock(const std::vector<uint8_t>& block, format::HandleId& device_id)
@@ -328,7 +217,7 @@ void WriteResourceAliasingGroupsAnnotation(nlohmann::ordered_json&              
     auto encoded_blocks = nlohmann::ordered_json::array();
     for (const auto& block : blocks)
     {
-        encoded_blocks.push_back(Base64Encode(block));
+        encoded_blocks.push_back(util::Base64Encode(block));
     }
     operation[format::kOperationAnnotationResourceAliasingGroups] = std::move(encoded_blocks);
 }
@@ -361,7 +250,7 @@ ResourceAliasingGroupsPayloads ReadResourceAliasingGroupsAnnotation(const std::s
         std::vector<uint8_t> block;
         format::HandleId     device_id = format::kNullHandleId;
 
-        if (!encoded_block.is_string() || !Base64Decode(encoded_block.get_ref<const std::string&>(), block) ||
+        if (!encoded_block.is_string() || !util::Base64Decode(encoded_block.get_ref<const std::string&>(), block) ||
             !IsResourceAliasingGroupsBlock(block, device_id))
         {
             GFXRECON_LOG_WARNING("Ignoring an entry of the operation annotation that is not a resource aliasing "

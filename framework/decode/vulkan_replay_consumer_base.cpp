@@ -7624,6 +7624,11 @@ VulkanReplayConsumerBase::OverrideCreateBuffer(PFN_vkCreateBuffer               
                                                       replay_create_info->queueFamilyIndexCount,
                                                       replay_create_info->pQueueFamilyIndices);
 
+        if (const auto locations = resolved_locations_.find(capture_id); locations != resolved_locations_.end())
+        {
+            buffer_info->resolved_locations = locations->second;
+        }
+
         // track buffer-handle
         buffer_info->capture_id = capture_id;
         buffer_info->handle     = *replay_buffer;
@@ -14112,6 +14117,8 @@ void VulkanReplayConsumerBase::ProcessAnnotation(uint64_t               block_in
     {
         pending_resource_aliasing_groups_.try_emplace(device_id, std::move(payload));
     }
+
+    resolved_locations_.merge(ReadResolvedLocationsAnnotation(data));
 }
 
 void VulkanReplayConsumerBase::ApplyPendingResourceAliasingGroups(format::HandleId  device_id,

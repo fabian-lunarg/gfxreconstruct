@@ -42,6 +42,8 @@ target_sources(gfxrecon_util
                     $<$<BOOL:${BUILD_ANDROID_APP}>:${CMAKE_CURRENT_LIST_DIR}/android/intent.h>
                     $<$<BOOL:${BUILD_ANDROID_APP}>:${CMAKE_CURRENT_LIST_DIR}/android/intent.cpp>
                     ${CMAKE_CURRENT_LIST_DIR}/alignment_utils.h
+                    ${CMAKE_CURRENT_LIST_DIR}/base64.h
+                    ${CMAKE_CURRENT_LIST_DIR}/base64.cpp
                     ${CMAKE_CURRENT_LIST_DIR}/api_version_info.h
                     ${CMAKE_CURRENT_LIST_DIR}/api_version_info.cpp
                     ${CMAKE_CURRENT_LIST_DIR}/argument_parser.h

@@ -25,6 +25,7 @@
 #define GFXRECON_DECODE_VULKAN_OBJECT_INFO_H
 
 #include "decode/vulkan_mapped_group_handles.h"
+#include "decode/vulkan_resolved_locations.h"
 #include "decode/vulkan_resource_allocator.h"
 #include "decode/window.h"
 #include "format/format.h"
@@ -504,6 +505,9 @@ struct VulkanBufferInfo : public VulkanObjectInfo<VkBuffer>
     // map acceleration-structure capture-addresses to existing (alias) AS-handles
     std::unordered_map<VkDeviceAddress, std::unordered_set<const VulkanAccelerationStructureKHRInfo*>>
         acceleration_structures_capture_addresses;
+
+    // Locations that the address replacer leaves out, from the operation annotation
+    ResolvedLocations resolved_locations;
 };
 
 struct VulkanBufferViewInfo : public VulkanObjectInfo<VkBufferView>

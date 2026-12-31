@@ -242,6 +242,8 @@ target_sources(gfxrecon_decode
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_object_cleanup_util.cpp
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_mapped_group_handles.h
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_mapped_group_handles.cpp
+                    ${CMAKE_CURRENT_LIST_DIR}/vulkan_resolved_locations.h
+                    ${CMAKE_CURRENT_LIST_DIR}/vulkan_resolved_locations.cpp
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_object_info.h
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_object_info_table.h
                     ${CMAKE_CURRENT_LIST_DIR}/vulkan_object_info_table_base.h

@@ -96,6 +96,7 @@ constexpr char kOperationAnnotationTimestamp[]              = "timestamp";
 constexpr char kOperationAnnotationCaptureParameters[]      = "capture-parameters";
 constexpr char kOperationAnnotationTransformations[]        = "transformations";
 constexpr char kOperationAnnotationResourceAliasingGroups[] = "resource-aliasing-groups";
+constexpr char kOperationAnnotationResolvedLocations[]      = "resolved-locations";
 
 constexpr uint32_t MakeCompressedBlockType(uint32_t block_type)
 {

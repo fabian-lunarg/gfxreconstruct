@@ -2565,6 +2565,9 @@ class VulkanReplayConsumerBase : public VulkanConsumer, public AnnotationHandler
     // A set stays here until its device is created.
     ResourceAliasingGroupsPayloads pending_resource_aliasing_groups_;
 
+    // Resolved locations read from the operation annotation, by capture buffer id.
+    ResolvedLocationsMap resolved_locations_;
+
   protected:
     // Used by pipeline cache handling, there are the following two cases for the flag to be set:
     //
