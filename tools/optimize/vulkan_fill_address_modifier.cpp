@@ -348,8 +348,7 @@ void VulkanFillAddressModifier::MarkHandles(format::HandleId                    
 
     util::MemoryOutputStream block;
     WriteFillMemory2Block(&block, memory_id, ranges, records);
-    CurrentBlockEdit().DropBlock();
-    CurrentBlockEdit().AddMetaCommand(BlockEdit::Position::kBefore, block);
+    CurrentBlockEdit().ReplaceBlock(block);
 }
 
 void VulkanFillAddressModifier::Process_vkFreeMemory(const decode::ApiCallInfo& call_info,

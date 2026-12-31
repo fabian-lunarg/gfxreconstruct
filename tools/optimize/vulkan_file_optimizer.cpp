@@ -280,6 +280,14 @@ bool VulkanFileOptimizer::ModifierDispatch(const Args&              args,
             return false;
         }
     }
+    else if (const auto& replacement = block_edit.Replacement(); !replacement.empty())
+    {
+        if (!WriteBytes(replacement.data(), replacement.size()))
+        {
+            HandleBlockWriteError(decode::kErrorWritingBlockData, "Failed to write replacement block");
+            return false;
+        }
+    }
     else
     {
         bool written = false;

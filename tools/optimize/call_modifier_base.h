@@ -96,6 +96,19 @@ class BlockEdit
     void DropBlock() { dropped_ = true; }
 
     /**
+     * @brief   Write another block instead of the current one, so block indices stay aligned.
+     *
+     * The block is written as is, like a meta-command. Only one modifier can replace a block.
+     *
+     * @param   block  the complete serialised block, header included.
+     */
+    void ReplaceBlock(const util::MemoryOutputStream& block)
+    {
+        GFXRECON_ASSERT(replacement_.empty());
+        replacement_ = to_bytes(block);
+    }
+
+    /**
      * @brief   Queue an API call to be written around the current block.
      *
      * @param   where       whether the call is written before or after the current block.
@@ -136,6 +149,13 @@ class BlockEdit
     bool IsBlockDropped() const { return dropped_; }
 
     /**
+     * @brief   The block to write instead of the current one.
+     *
+     * @return  the complete serialised block, empty if no modifier replaced the current one.
+     */
+    const std::vector<uint8_t>& Replacement() const { return replacement_; }
+
+    /**
      * @brief   The calls queued for one side of the current block.
      *
      * @param   where  whether to return the calls written before or after the current block.
@@ -160,6 +180,7 @@ class BlockEdit
 
     encode::ParameterBuffer& parameters_;
     bool                     dropped_{ false };
+    std::vector<uint8_t>     replacement_;
     std::vector<QueuedCall>  pre_calls_;
     std::vector<QueuedCall>  post_calls_;
 };
